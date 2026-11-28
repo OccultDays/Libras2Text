@@ -16,12 +16,15 @@ def exportar(fonte_dados="base_anatomica"):
         valores = arvore.value[:, 0, :]
         totais = valores.sum(axis=1, keepdims=True)
         probabilidades = np.divide(valores, totais, out=np.zeros_like(valores), where=totais != 0)
+        probs_arred = np.round(probabilidades, 4).tolist()
+        eh_folha = (arvore.children_left == -1).tolist()
+        probs_otim = [probs_arred[idx] if folha else [] for idx, folha in enumerate(eh_folha)]
         arvores.append({
             "esquerda": arvore.children_left.tolist(),
             "direita": arvore.children_right.tolist(),
             "caracteristica": arvore.feature.tolist(),
             "limite": np.round(arvore.threshold, 6).tolist(),
-            "probabilidades": np.round(probabilidades, 4).tolist(),
+            "probabilidades": probs_otim,
         })
 
     artefato = {
