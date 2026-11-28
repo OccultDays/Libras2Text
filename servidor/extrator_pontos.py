@@ -79,11 +79,27 @@ def filtrar_maos_ativas(pontos_maos_3d, largura_quadro=480, altura_quadro=640, p
     candidatas.sort(key=lambda item: item["raw_y"])
     alta = candidatas[0]
     baixa = candidatas[1]
-    dif_py = baixa["py"] - alta["py"]
+    esc_alta = max(alta["escala_mao"], 0.05)
+    dist_pulso = math.hypot(
+        (float(alta["mao"][0][0]) - float(baixa["mao"][0][0])) * escala_x,
+        (float(alta["mao"][0][1]) - float(baixa["mao"][0][1])) * escala_y,
+    ) / esc_alta
+    dist_meio = math.hypot(
+        (float(alta["mao"][9][0]) - float(baixa["mao"][9][0])) * escala_x,
+        (float(alta["mao"][9][1]) - float(baixa["mao"][9][1])) * escala_y,
+    ) / esc_alta
     dx_ind = (float(alta["mao"][8][0]) - float(baixa["mao"][8][0])) * escala_x
     dy_ind = (float(alta["mao"][8][1]) - float(baixa["mao"][8][1])) * escala_y
-    dist_ind = math.hypot(dx_ind, dy_ind) / max(alta["escala_mao"], 0.05)
+    dist_ind = math.hypot(dx_ind, dy_ind) / esc_alta
+    v_ax = float(alta["mao"][5][0]) - float(alta["mao"][17][0])
+    v_ay = float(alta["mao"][5][1]) - float(alta["mao"][17][1])
+    v_bx = float(baixa["mao"][5][0]) - float(baixa["mao"][17][0])
+    v_by = float(baixa["mao"][5][1]) - float(baixa["mao"][17][1])
+    mesmo_lado = (v_ax * v_bx + v_ay * v_by) > 0.0
+    if (dist_pulso < 0.30 and dist_meio < 0.34 and dist_ind < 0.36 and mesmo_lado) or (dist_pulso < 0.12 and dist_meio < 0.16):
+        return [alta["mao"]]
 
+    dif_py = baixa["py"] - alta["py"]
     baixa_em_repouso = (
         (baixa["py"] >= 1.22 and dif_py >= 0.45 and dist_ind >= 1.10)
         or (dif_py >= 0.65 and dist_ind >= 1.30)
@@ -343,15 +359,14 @@ def montar_vetor_temporal(historico):
     if len(vetor_base) >= 98 and vetor_base[92] < 0.5 and n_hist >= 2:
         recuperou = False
         for idx_ant in range(n_hist - 2, max(-1, n_hist - 4), -1):
-            anterior = historico[idx_ant]
-            if len(anterior["vetor"]) >= 98 and anterior["vetor"][92] > 0.5:
-                vetor_base[92:98] = anterior["vetor"][92:98]
+            va = historico[idx_ant]["vetor"]
+            if len(va) >= 98 and va[92] > 0.5:
+                vetor_base[92:98] = va[92:98]
                 recuperou = True
                 break
         if not recuperou:
             for idx_ant in range(n_hist - 4, -1, -1):
-                anterior = historico[idx_ant]
-                va = anterior["vetor"]
+                va = historico[idx_ant]["vetor"]
                 if len(va) >= 98 and va[92] > 0.5 and (va[94] <= 0.85 or va[93] <= 1.25):
                     vetor_base[92:98] = va[92:98]
                     break

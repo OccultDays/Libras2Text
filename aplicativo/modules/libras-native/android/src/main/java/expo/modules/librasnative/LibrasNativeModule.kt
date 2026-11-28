@@ -8,7 +8,7 @@ class LibrasNativeModule : Module() {
     Name("LibrasNative")
 
     View(LibrasNativeCameraView::class) {
-      Events("onLandmarks", "onCameraReady", "onCameraError")
+      Events("onLandmarks", "onCameraReady", "onCameraError", "onVideoGravado")
 
       Prop("active") { view: LibrasNativeCameraView, active: Boolean ->
         view.setActive(active)
@@ -20,6 +20,10 @@ class LibrasNativeModule : Module() {
 
       Prop("facing") { view: LibrasNativeCameraView, facing: String ->
         view.setFacing(facing)
+      }
+
+      Prop("gravando") { view: LibrasNativeCameraView, gravando: Boolean ->
+        view.definirGravando(gravando)
       }
     }
   }

@@ -42,13 +42,23 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
+import kotlin.math.round
 
 class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
+  private class QuadroGravadoNativo(
+    val instanteMs: Int,
+    val largura: Int,
+    val altura: Int,
+    val maos: Array<FloatArray>,
+    val pose: FloatArray?
+  )
+
   private val conteinerCamera = FrameLayout(context)
   private val previewView = TextureView(context)
   private val camadaRastreamento = CamadaRastreamentoCorpo(context)
   private val analyzerExecutor: ExecutorService = Executors.newSingleThreadExecutor()
   private val executorPose: ExecutorService = Executors.newSingleThreadExecutor()
+  private val executorExportacao: ExecutorService = Executors.newSingleThreadExecutor()
   private val poseOcupada = AtomicBoolean(false)
 
   private var cameraProvider: ProcessCameraProvider? = null
@@ -74,11 +84,19 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
   private var bufferLargura = 480
   private var bufferAltura = 640
   @Volatile private var instanteUltimaPoseMs = 0L
-  @Volatile private var ultimaPose: List<List<Double>> = emptyList()
+  @Volatile private var ultimaPosePlana: FloatArray? = null
+
+  private val travaGravacao = Any()
+  private val bufferGravacao = ArrayList<QuadroGravadoNativo>(400)
+  @Volatile private var gravandoAtivo = false
+  private var inicioGravacaoMs = 0L
+  private var ultimoQuadroGravadoMs = 0L
+  private var ultimoEventoTempoMs = 0L
 
   private val onLandmarks by EventDispatcher()
   private val onCameraReady by EventDispatcher()
   private val onCameraError by EventDispatcher()
+  private val onVideoGravado by EventDispatcher()
 
   init {
     val paramsFrame = FrameLayout.LayoutParams(
@@ -162,6 +180,45 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
     camadaRastreamento.limpar()
     atualizarTransformacaoPrevia()
     if (active) startCamera()
+  }
+
+  fun definirGravando(valor: Boolean) {
+    val capturados: List<QuadroGravadoNativo>? = synchronized(travaGravacao) {
+      if (valor) {
+        if (gravandoAtivo) return
+        bufferGravacao.clear()
+        inicioGravacaoMs = SystemClock.elapsedRealtime()
+        ultimoQuadroGravadoMs = 0L
+        gravandoAtivo = true
+        null
+      } else {
+        if (!gravandoAtivo) return
+        gravandoAtivo = false
+        val copia = ArrayList(bufferGravacao)
+        bufferGravacao.clear()
+        copia
+      }
+    }
+
+    if (capturados != null && !executorExportacao.isShutdown) {
+      try {
+        executorExportacao.execute {
+          val json = serializarQuadrosJson(capturados)
+          postarNaInterface {
+            onVideoGravado(
+              mapOf(
+                "quadros_json" to json,
+                "total_quadros" to capturados.size
+              )
+            )
+          }
+        }
+      } catch (_: Throwable) {
+        postarNaInterface {
+          onVideoGravado(mapOf("quadros_json" to "[]", "total_quadros" to 0))
+        }
+      }
+    }
   }
 
   private fun startCamera() {
@@ -280,6 +337,10 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
   private fun stopCamera() {
     bindGeneration++
     readyNotified = false
+    synchronized(travaGravacao) {
+      gravandoAtivo = false
+      bufferGravacao.clear()
+    }
     camadaRastreamento.limpar()
     val provider = cameraProvider
     if (provider != null) {
@@ -304,7 +365,7 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
       try {
         executorPose.execute {
           fecharDetectorPose()
-          ultimaPose = emptyList()
+          ultimaPosePlana = null
           instanteUltimaPoseMs = 0L
         }
       } catch (_: Throwable) {}
@@ -438,7 +499,7 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
       if (poseLandmarks != null && poseLandmarks.size > 16) {
         val indicesPose = intArrayOf(0, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
         val pontosTela = FloatArray(indicesPose.size * 3)
-        val listaPose = ArrayList<List<Double>>(indicesPose.size)
+        val planoPose = FloatArray(indicesPose.size * 2)
         for (i in indicesPose.indices) {
           val p = poseLandmarks[indicesPose[i]]
           val px = p.x()
@@ -448,16 +509,17 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
           pontosTela[i * 3] = px
           pontosTela[i * 3 + 1] = py
           pontosTela[i * 3 + 2] = visivel
-          listaPose.add(listOf(px.toDouble(), py.toDouble()))
+          planoPose[i * 2] = px
+          planoPose[i * 2 + 1] = py
         }
-        ultimaPose = listaPose
+        ultimaPosePlana = planoPose
         camadaRastreamento.atualizarPose(pontosTela, bitmapPose.width, bitmapPose.height, facing == "front")
       } else {
-        ultimaPose = emptyList()
+        ultimaPosePlana = null
         camadaRastreamento.atualizarPose(null, bitmapPose.width, bitmapPose.height, facing == "front")
       }
     } catch (_: Throwable) {
-      ultimaPose = emptyList()
+      ultimaPosePlana = null
       camadaRastreamento.atualizarPose(null, bitmapPose.width, bitmapPose.height, facing == "front")
     } finally {
       try { imagemPose?.close() } catch (_: Throwable) {}
@@ -516,7 +578,7 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
         quadrosSemMaoConsecutivos++
         camadaRastreamento.atualizarMaos(emptyList(), larguraImg, alturaImg, espelhar)
         if (agoraMs - instanteUltimaPoseMs > 1200L) {
-          ultimaPose = emptyList()
+          ultimaPosePlana = null
           camadaRastreamento.atualizarPose(null, larguraImg, alturaImg, espelhar)
         }
         if (instanteCriacaoMaoMs > 0L && quadrosSemMaoConsecutivos >= 8 && (agoraMs - instanteCriacaoMaoMs) >= 90_000L) {
@@ -525,8 +587,39 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
         }
       }
 
-      val tempoMs = (SystemClock.elapsedRealtimeNanos() - inicioNs) / 1_000_000.0
-      emitLandmarks(ultimaPose, listaMaos, tempoMs, larguraImg, alturaImg)
+      if (gravandoAtivo) {
+        synchronized(travaGravacao) {
+          if (gravandoAtivo && agoraMs - ultimoQuadroGravadoMs >= 82L && bufferGravacao.size < 420) {
+            ultimoQuadroGravadoMs = agoraMs
+            val maosCopia = Array(listaMaos.size) { idxMao ->
+              val origem = listaMaos[idxMao]
+              val arr = FloatArray(63)
+              for (i in 0 until 21) {
+                val pt = origem[i]
+                arr[i * 3] = pt.x()
+                arr[i * 3 + 1] = pt.y()
+                arr[i * 3 + 2] = pt.z()
+              }
+              arr
+            }
+            val instanteRel = (agoraMs - inicioGravacaoMs).coerceAtLeast(0L).toInt()
+            bufferGravacao.add(
+              QuadroGravadoNativo(
+                instanteMs = instanteRel,
+                largura = larguraImg,
+                altura = alturaImg,
+                maos = maosCopia,
+                pose = ultimaPosePlana
+              )
+            )
+          }
+        }
+      } else if (agoraMs - ultimoEventoTempoMs >= 500L) {
+        ultimoEventoTempoMs = agoraMs
+        val tempoMs = (SystemClock.elapsedRealtimeNanos() - inicioNs) / 1_000_000.0
+        emitirTempoRastreamento(tempoMs)
+      }
+
       if (lastError.isNotEmpty()) {
         postarNaInterface { lastError = "" }
       }
@@ -545,35 +638,66 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
     }
   }
 
-  private fun emitLandmarks(
-    rawPose: List<List<Double>>,
-    hands: List<List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark>>,
-    tempoMs: Double,
-    larguraQuadro: Int,
-    alturaQuadro: Int
-  ) {
-    val modelHands3d = if (hands.isEmpty()) {
-      emptyList()
-    } else {
-      hands.map { hand ->
-        hand.map { listOf(it.x().toDouble(), it.y().toDouble(), it.z().toDouble()) }
-      }
-    }
-
-    val dados = mapOf(
-      "tem_mao" to hands.isNotEmpty(),
-      "largura_quadro" to larguraQuadro,
-      "altura_quadro" to alturaQuadro,
-      "tempo_ms" to tempoMs,
-      "pontos_pose" to rawPose,
-      "pontos_maos_3d" to modelHands3d
-    )
-
+  private fun emitirTempoRastreamento(tempoMs: Double) {
+    val dados = mapOf("tempo_ms" to tempoMs)
     postarNaInterface {
-      if (active) {
+      if (active && !gravandoAtivo) {
         onLandmarks(dados)
       }
     }
+  }
+
+  private fun anexarNumeroJson(sb: StringBuilder, valor: Float) {
+    val arredondado = if (valor.isFinite()) round(valor * 100000f) / 100000f else 0f
+    sb.append(arredondado)
+  }
+
+  private fun serializarQuadrosJson(quadros: List<QuadroGravadoNativo>): String {
+    val sb = StringBuilder(quadros.size * 1800 + 16)
+    sb.append('[')
+    for (iq in quadros.indices) {
+      if (iq > 0) sb.append(',')
+      val q = quadros[iq]
+      sb.append("{\"instante\":").append(q.instanteMs)
+      sb.append(",\"larg\":").append(q.largura)
+      sb.append(",\"alt\":").append(q.altura)
+      sb.append(",\"maosBrutas\":[")
+      for (im in q.maos.indices) {
+        if (im > 0) sb.append(',')
+        val mao = q.maos[im]
+        sb.append('[')
+        for (p in 0 until 21) {
+          if (p > 0) sb.append(',')
+          sb.append('[')
+          anexarNumeroJson(sb, mao[p * 3])
+          sb.append(',')
+          anexarNumeroJson(sb, mao[p * 3 + 1])
+          sb.append(',')
+          anexarNumeroJson(sb, mao[p * 3 + 2])
+          sb.append(']')
+        }
+        sb.append(']')
+      }
+      sb.append("],\"pontosPose\":")
+      val pose = q.pose
+      if (pose == null || pose.size < 26) {
+        sb.append("null")
+      } else {
+        sb.append('[')
+        for (ip in 0 until 13) {
+          if (ip > 0) sb.append(',')
+          sb.append('[')
+          anexarNumeroJson(sb, pose[ip * 2])
+          sb.append(',')
+          anexarNumeroJson(sb, pose[ip * 2 + 1])
+          sb.append(']')
+        }
+        sb.append(']')
+      }
+      sb.append('}')
+    }
+    sb.append(']')
+    return sb.toString()
   }
 
   private fun reportError(message: String) {
@@ -591,6 +715,7 @@ class LibrasNativeCameraView(context: Context, appContext: AppContext) : ExpoVie
     stopCamera()
     if (!analyzerExecutor.isShutdown) analyzerExecutor.shutdown()
     if (!executorPose.isShutdown) executorPose.shutdown()
+    if (!executorExportacao.isShutdown) executorExportacao.shutdown()
     super.onDetachedFromWindow()
   }
 

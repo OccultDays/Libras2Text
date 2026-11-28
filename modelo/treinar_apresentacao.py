@@ -693,13 +693,14 @@ def extrair_dataset_apresentacao(sinais_filtro=None):
         for caminho in lista:
             origem = f"{sinal}/{os.path.basename(caminho)}"
             for recorte, espelhar, zoom in visoes:
+                eh_base_original = not espelhar and not recorte and abs(zoom - 1.0) < 1e-3
                 seq = extrair_sequencia_video(
                     extrator,
                     caminho,
                     recorte_celular=recorte,
                     espelhar=espelhar,
                     zoom=zoom,
-                    coletar_neutro=(not espelhar and not recorte and abs(zoom - 1.0) < 1e-3),
+                    coletar_neutro=eh_base_original,
                 )
                 if seq is None:
                     continue
@@ -746,6 +747,8 @@ def extrair_dataset_apresentacao(sinais_filtro=None):
                         if t["quadros"] < 2 and n_val >= 4:
                             continue
                         if sinal in sinais_2m and t["vetor"][92] < 0.5 and any(tt["vetor"][92] > 0.5 for tt in j["trilhas"]):
+                            continue
+                        if sinal == "TEXTO" and t["vetor"][93] > 1.80 and t["vetor"][131] > 1.35:
                             continue
                         linhas.append([sinal, origem] + [round(float(x), 6) for x in t["vetor"]])
                         total_sinal += 1
@@ -849,6 +852,8 @@ def montar_pesos(rotulos_sint, rotulos_reais):
             alvo = 85.0
         elif r == "BOM":
             alvo = 115.0
+        elif r == "TEXTO":
+            alvo = 140.0
         else:
             alvo = 150.0
         if r in cont_sint:

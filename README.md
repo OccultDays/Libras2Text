@@ -1,6 +1,6 @@
 # Libras2Text
 
-Aplicativo mobile em React Native para traducao em tempo real da Lingua Brasileira de Sinais (Libras) para texto, com rastreamento nativo de maos e corpo via MediaPipe e classificacao por Random Forest diretamente no celular (100% offline).
+Aplicativo mobile em React Native para traducao de videos gravados na Lingua Brasileira de Sinais (Libras) para texto, com rastreamento nativo de maos e corpo via MediaPipe e segmentacao/classificacao por Random Forest diretamente no celular (100% offline).
 
 ---
 
@@ -9,8 +9,8 @@ Aplicativo mobile em React Native para traducao em tempo real da Lingua Brasilei
 O Libras2Text executa todo o processamento no proprio aparelho Android:
 1. **Captura e rastreamento nativo**: a camera utiliza CameraX (`360x480` em proporcao `4:3` alinhada entre previa e analise, com rotacao nativa) integrada ao MediaPipe Tasks Vision (`marcador_maos.task` em `RunningMode.VIDEO` com aceleracao GPU, limiares de presenca/rastreamento em `0.50`, timestamp real do quadro e reinicio automatico em pausas longas, alem de `marcador_pose.task` em thread separada a cada 250 ms), detectando 21 pontos anatomicos de cada mao e 13 pontos superiores do corpo.
 2. **Line tracing nativo**: a `View` nativa Android (`CamadaRastreamentoCorpo`, usando `Canvas` acelerado por hardware com arrays pre-alocados) desenha em tempo real os pontos e ligacoes das maos em verde sobre a camera, respeitando escala e espelhamento da camera frontal ou traseira. O desenho dos 13 pontos superiores do corpo (rosto, torax superior e bracos) tambem esta implementado na view, mas desativado por padrao (`desenharCorpo = false`), enquanto o `PoseLandmarker` segue alimentando as metricas corporais do classificador.
-3. **Extracao de caracteristicas e filtro de repouso**: calcula o vetor de 110 caracteristicas no Vocabulario Padrao e estende para 132 caracteristicas no Vocabulario Expandido (adicionando formato dos 5 dedos da mao de apoio, toque polegar-palma e indicador-pulso, orientacao da palma, separacao lateral e giro de punho), filtrando maos paradas na zona inferior de repouso e preservando o contexto bimanual durante oclusoes curtas.
-4. **Classificacao local**: os classificadores Random Forest estao embarcados em JSON (`modelo_libras_mobile.json` com 80 arvores no vocabulario padrao e `modelo_apresentacao_mobile.json` com 100 arvores e folhas esparsas no vocabulario expandido, alternaveis no indicador de status do cabecalho) e sao percorridos pelo JavaScript em cerca de 1 ms, sem internet ou servidor externo.
+3. **Gravacao nativa em memoria primitiva**: ao pressionar `Gravar Video (ate 30s)`, o proprio modulo Kotlin (`LibrasNativeCameraView.kt`) armazena os marcos 3D em arrays primitivos (`FloatArray`) na thread da camera (~12 fps, intervalo de `82 ms`, ate 30 s), sem trafego pela ponte React Native/JSI e sem re-renderizar a tela da camera enquanto grava.
+4. **Decodificacao Viterbi offline e classificacao local**: ao tocar em `Parar e Traduzir` (ou ao atingir 30 s), o Kotlin serializa a sequencia em background e envia um unico evento (`onVideoGravado`) ao JavaScript. Em seguida, `decodificar_sequencia.js` recorta as bordas de toque no botao, aplica o filtro de repouso calibrado para selfie, limpa o historico na troca sustentada entre 1 e 2 maos, avalia as arvores da Random Forest embarcada (`modelo_libras_mobile.json` com folhas esparsas e 80 arvores no vocabulario padrao; `modelo_apresentacao_mobile.json` com 100 arvores no vocabulario expandido) aplicando compatibilidade bimanual de subclasses e decodifica trechos continuos via Viterbi semi-Markov, anexando os termos na caixa de texto sem internet.
 
 ---
 
@@ -21,12 +21,15 @@ Libras2Text/
 ├── Libras2Text.apk                             # APK de producao pronto para instalar
 ├── README.md                                   # Documentacao do projeto
 ├── aplicativo/                                 # Codigo do app React Native (Expo SDK 58)
-│   ├── App.js                                  # Interface, extracao de 110 caracteristicas e inferencia local
+│   ├── App.js                                  # Interface enxuta e controle da camera/gravacao (ate 30s)
 │   ├── index.js                                # Ponto de entrada
 │   ├── app.json                                # Configuracoes e permissoes do aplicativo
 │   ├── package.json                            # Dependencias do projeto
+│   ├── src/
+│   │   ├── extrator_caracteristicas.js         # Extracao geometrica 3D (110/132 atributos) e filtro selfie
+│   │   └── decodificador_sequencia.js          # Random Forest, compatibilidade bimanual e Viterbi semi-Markov
 │   ├── assets/
-│   │   ├── modelo_libras_mobile.json           # Modelo Random Forest padrao exportado para o app
+│   │   ├── modelo_libras_mobile.json           # Modelo Random Forest padrao com folhas esparsas
 │   │   └── modelo_apresentacao_mobile.json     # Modelo Random Forest do vocabulario expandido
 │   ├── modules/libras-native/                  # Modulo nativo Android (CameraX + MediaPipe)
 │   │   ├── expo-module.config.json             # Registro do modulo no Expo
@@ -94,7 +97,7 @@ O modelo foi treinado com base nas referencias oficiais do INES, Dicionario de L
 - **AJUDA**: mao dominante impulsionada com apoio da outra mao na altura do peito.
 - **NEUTRO** *(classe interna suprimida)*: treinada com quadros reais de repouso e transicoes para evitar falsos positivos entre gestos.
 
-O **Vocabulario Expandido** adiciona mais sinais para frases completas em tempo real (detalhados na Secao 8).
+O **Vocabulario Expandido** adiciona mais sinais para frases completas (detalhados na Secao 8).
 
 ---
 
@@ -110,11 +113,11 @@ Para garantir a mesma representacao numerica no app e no treino:
    - *14 atributos estaticos/bimanuais*: orientacao simetrica da palma, magnitude do determinante da palma, distancia polegar-base do indicador, distancias polegar/indicador ate palma e pulso da outra mao, separacao horizontal/vertical entre pulsos, diferenca de curvatura entre as maos e curvatura dos 5 dedos da mao de apoio.
    - *8 atributos temporais*: amplitude e inversao de sinal do determinante da palma (giro de punho), energia e amplitude do polegar relativo a palma, amplitude e cruzamento horizontal entre pulsos, oscilacao do indicador no pulso de apoio e menor distancia polegar-palma na janela.
 
-Melhorias aplicadas no pipeline (espelhadas em `App.js` e `extrator_pontos.py`):
-- **Filtro de mao em repouso e classe `NEUTRO`**: ignora maos paradas na regiao inferior de repouso e suprime quadros classificados como `NEUTRO` (repouso/transicao).
-- **Memoria de oclusao bimanual**: preserva as metricas da segunda mao (inclusive os atributos da mao de apoio no vetor de 132 caracteristicas) dentro da janela de 1,1 s quando as maos estavam encostadas antes de uma cobrir a outra.
-- **Agrupamento de sub-variacoes**: soma probabilidades das sub-classes internas (`DIA_ROSTO` + `DIA_SOL` -> `DIA` e `2_HORIZ` + `2_VERT` -> `2`), mantendo cada palavra independente no texto.
-- **Acumulador de gesto longo (2,5 s) com maturidade do buffer**: soma a confianca ponderada pela maturidade da trilha (`min(1,0, quadros / 4,0)`) durante toda a gravacao para evitar que os primeiros quadros de entrada da mao ou transicoes curtas superem o sinal completo.
+Melhorias aplicadas no pipeline (divididas em `aplicativo/src/` e espelhadas em `extrator_pontos.py`):
+- **Filtro NMS 2D e mao em repouso calibrado para selfie**: aplica supressao nao-maxima 2D em `filtrarMaosAtivas`/`filtrar_maos_ativas` contra deteccoes duplicadas do MediaPipe `RunningMode.VIDEO` na mesma mao fisica (`distPulso < 0,30 && distMeio < 0,34 && distInd < 0,36 && mesmoLado`, ou `< 0,12` e `< 0,16`), ignora maos paradas na regiao da cintura (`py >= 1,35 && iy >= 1,28 && rawY >= 0,80`) sem cortar maos de apoio mais baixas em distancia de selfie (`TEMPO`, `APLICATIVO`, `TRADUZIR`), e suprime quadros classificados como `NEUTRO` ou com mao parada na linha inferior (`py >= 1,32`).
+- **Mudanca sustentada de regime (`1 <-> 2` maos)**: preserva a oclusao curta entre sinais bimanuais, mas quando a cena muda de contagem de maos por `>= 2` quadros seguidos poda quadros incompativeis na trilha (`temOutra < 0,5` em 1 mao e `> 0,5` em 2 maos), eliminando vetores hibridos nas transicoes `LIBRAS -> 2 -> TEXTO`.
+- **Compatibilidade bimanual e coerencia fisica de `TEXTO`**: penaliza sub-classes incompativeis com a quantidade de maos (`DIA_SOL` sem 2a mao; `DIA_ROSTO` e `2_*` com 2 maos) agregando por `Math.max` (com pequeno reforco apenas entre `2_HORIZ`/`2_VERT` em 1 mao), e amortece `TEXTO` quando falta a segunda mao, as maos estao afastadas/sem movimento, a mao de apoio esta fechada em punho ou simetrica sem contato de carimbo.
+- **Decodificador Viterbi semi-Markov (`decodificador_sequencia.js`)**: descarta as bordas de clique no botao (`280 ms` iniciais e `320 ms` finais em paradas manuais, alem de poda inicial ampliada em reentrada pos-gap longa), agrupa ilhas ativas com corte de fechamento em `>= 3` quadros inativos, suaviza probabilidades com nucleo bilateral `[0,14; 0,23; 0,26; 0,23; 0,14]`, aplica Programacao Dinamica (Viterbi com estado `TRANSICAO`, entropia de Shannon, duracao minima de 3 quadros para letras/`2` e 5 para palavras, e corte especifico `med >= 0,38` ou `pico >= 0,58` para `TEXTO`), suprime micro-eventos de preparacao em `"2"` (`<= 6` passos) colados antes de `TRADUZIR`/`INOVACAO` e funde repeticoes acidentais da mesma palavra em micro-hesitacoes (`BOM BOM`).
 
 ---
 
@@ -149,7 +152,7 @@ O arquivo compilado pronto para uso esta na raiz:
    adb install -r Libras2Text.apk
    ```
 3. No celular, abra o aplicativo e conceda a permissao de uso da camera quando solicitada.
-4. Enquadre rosto, ombros e maos. O line tracing desenhara as maos em verde sobre a camera, exibindo o sinal traduzido, a confianca e o tempo de inferencia em milissegundos.
+4. Enquadre rosto, ombros e maos. O line tracing desenhara as maos em verde sobre a camera. Toque em `Gravar Video (ate 30s)`, execute um sinal ou uma sequencia de sinais e toque em `Parar e Traduzir` (ou aguarde o limite de 30 s) para ver o resumo da analise e acumular os termos no `Texto Traduzido`.
 
 ---
 
@@ -193,30 +196,28 @@ Caso faca alteracoes no codigo do aplicativo ou no modelo:
 
 ## 8. Funcionamento da Interface
 
-- **Cabecalho**: exibe o seletor discreto de vocabulario na linha de status (`Vocabulario: Padrao (Offline)` ou `Vocabulario: Expandido (Offline)`, alternado com um toque direto no texto de status, sem botoes extras), a contagem do buffer temporal (ate 9 quadros), o tempo total de inferencia em ms e a camera ativa.
-- **Area de Video**: visualizacao da camera em formato 3:4 (`360x480`) com o line tracing em `Canvas` nativo desenhado sobre as maos.
-- **Painel de Traducao**: mostra o sinal reconhecido em destaque, o percentual de confianca e o texto acumulado.
+- **Cabecalho**: exibe `Libras2Text` na linha superior junto ao seletor discreto de vocabulario (`Vocabulario: Padrao` ou `Vocabulario: Expandido`, alternado com um toque direto no texto), e na linha inferior mostra o cronometro/limite (`Ate 30s por video | XX ms` ou `Gravando: Xs / 30s`) e a camera ativa (`Frontal` ou `Traseira`).
+- **Area de Video**: visualizacao limpa da camera em formato 3:4 (`360x480`) isolada via `React.memo` (`SecaoCamera`) sem sobreposicoes animadas durante a gravacao, exibindo apenas o line tracing em `Canvas` nativo desenhado sobre as maos.
+- **Painel de Traducao**: caixa unica em fundo branco com titulo `Texto Traduzido`, status curto alinhado a direita (`Pronto`, `Gravando...`, `Analisando...` ou `X sinais (Y ms)`, sem repetir a frase traduzida) e texto acumulado via `anexarTokensAoTexto`.
 - **Botoes de Acao**:
-  - `Gravar Gesto Longo (2.5s)`: contagem regressiva de 3 s e captura focada de 2,5 s com pontuacao acumulada para sinais com movimento.
-  - `Iniciar / Pausar Traducao Continua`: liga ou pausa a classificacao frame a frame.
-  - `+ Frase`: insere manualmente o sinal atual no texto traduzido.
+  - `Gravar Video (ate 30s)` / `Parar e Traduzir`: inicia a gravacao nativa dos pontos 3D da cena (com encerramento automatico ao atingir 30 s) e executa a decodificacao Viterbi offline ao parar.
   - `Espaco`: adiciona espaco entre palavras.
   - `Apagar`: apaga o ultimo termo inserido.
   - `Limpar`: limpa todo o texto acumulado.
-  - `Trocar Camera`: alterna entre camera frontal e traseira.
+  - `Trocar para Camera Traseira / Frontal`: botao unico para alternar entre camera frontal e traseira fora da gravacao.
 
-### Vocabulario Expandido (Apresentacao em Tempo Real)
+### Vocabulario Expandido (Apresentacao)
 
-Alem do vocabulario padrao (`aplicativo/assets/modelo_libras_mobile.json`), o aplicativo conta com o **Vocabulario Expandido** (`aplicativo/assets/modelo_apresentacao_mobile.json`, 3,88 MB com probabilidades gravadas apenas nas folhas, 100 arvores, 132 atributos, 12 sinais exibidos / 15 classes internas), alternavel ao tocar em `Vocabulario: Padrao (Offline)` no cabecalho e treinado especificamente com janelas reais curadas visualmente (7.454 amostras em `modelo/dataset_apresentacao_reais.csv`) das bases INES, V-LIBRASIL/UFPE, Glossario Letras-Libras UFSC, SignBank UFSC, SpreadTheSign, MALTA-LIBRAS e clipes educacionais do YouTube:
+Alem do vocabulario padrao (`aplicativo/assets/modelo_libras_mobile.json`, exportado com folhas esparsas em 7,11 MB), o aplicativo conta com o **Vocabulario Expandido** (`aplicativo/assets/modelo_apresentacao_mobile.json`, 3,80 MB com probabilidades gravadas apenas nas folhas, 100 arvores, 132 atributos, 12 sinais exibidos / 15 classes internas), alternavel ao tocar em `Vocabulario: Padrao` no cabecalho e treinado especificamente com janelas reais curadas visualmente (7.418 amostras em `modelo/dataset_apresentacao_reais.csv`) das bases INES, V-LIBRASIL/UFPE, Glossario Letras-Libras UFSC, SignBank UFSC, SpreadTheSign, MALTA-LIBRAS e clipes educacionais do YouTube:
 
-- **Sinais independentes em tempo real**: `BOM` · `DIA` · `LIBRAS` · `2` · `TEXTO` · `APLICATIVO` · `TRADUZIR` · `TEMPO` · `REAL` · `TRANSFORMAR` · `INOVACAO` (sinal oficial `NOVIDADE`) · `ACESSIBILIDADE` (`NEUTRO` suprimido na exibicao).
-- **Validacao real sem vazamento (`modelo/treinar_apresentacao.py --validar-lovo --recorte-celular` em `360x480`)**: **61/64 (95,3%)** no modo *Gravar Gesto (2.5s)* e **61/64 (95,3%)** na maioria das janelas (**64/64 = 100,0%** com o sinal correto em pelo menos 1 janela), destacando **100%** (gesto e maioria) em `BOM` (4/4), `DIA_ROSTO` (5/5), `2_HORIZ` (4/4), `2_VERT` (3/3), `ACESSIBILIDADE` (3/3), `APLICATIVO` (2/2), `INOVACAO` (3/3), `TEMPO` (8/8), `TRADUZIR` (7/7) e `TRANSFORMAR` (4/4), alem de `TEXTO` (4/4 gesto / 3/4 maioria), `DIA_SOL` (2/2 maioria / 1/2 gesto), `REAL` (7/8) e `LIBRAS` (6/7).
+- **Sinais independentes**: `BOM` · `DIA` · `LIBRAS` · `2` · `TEXTO` · `APLICATIVO` · `TRADUZIR` · `TEMPO` · `REAL` · `TRANSFORMAR` · `INOVACAO` (sinal oficial `NOVIDADE`) · `ACESSIBILIDADE` (`NEUTRO` suprimido na exibicao).
+- **Validacao real sem vazamento (`modelo/treinar_apresentacao.py --validar-lovo --recorte-celular` em `360x480`)**: **61/64 (95,3%)** no modo de janela acumulada e **60/64 (93,8%)** na maioria das janelas (**63/64 = 98,4%** com o sinal correto em pelo menos 1 janela; holdout interno de `96,88%`), destacando **100%** em `BOM` (4/4), `DIA_ROSTO` (5/5), `2_HORIZ` (4/4), `2_VERT` (3/3), `ACESSIBILIDADE` (3/3), `APLICATIVO` (2/2), `INOVACAO` (3/3), `TEMPO` (8/8), `TEXTO` (4/4 acumulado e maioria), `TRADUZIR` (7/7) e `TRANSFORMAR` (4/4), alem de `DIA_SOL` (1/2), `REAL` (7/8) e `LIBRAS` (6/7).
 
-### Estabilizacao Offline em Tempo Real (Sem Vies de Roteiro)
+### Segmentacao e Analise Offline de Video (Sem Vies de Roteiro)
 
-- **Classificacao 100% visual (`preverModeloLocal`)**: todas as predicoes dependem exclusivamente da camera e dos votos das arvores da Random Forest (sem bonus contextual nem juncao automatica de palavras), preservando `NEUTRO` suprimido na exibicao.
-- **Filtro de firmeza na traducao continua (`App.js`)**: exige buffer minimo (`>= 4` quadros) e `3` leituras consistentes seguidas com confianca `>= 50%` antes de inserir um sinal no texto, evitando disparos acidentais durante a movimentacao de entrada e saida da mao.
-- **Anti-repeticao leve**: impede duplicata consecutiva da mesma palavra e oscilacoes rapidas dentro de `1,5 s` (`1,2 s` para a mesma letra no mesmo final de palavra), liberando sempre via `+ Frase` ou `Apagar`.
+- **Classificacao 100% visual (`avaliarProbabilidadesModelo`)**: todas as predicoes dependem exclusivamente dos pontos capturados pela camera e dos votos das arvores da Random Forest (sem bonus contextual nem juncao automatica de palavras), aplicando coerencia bimanual nas sub-variacoes, checagem fisica de apoio/movimento para `TEXTO` e supressao de `NEUTRO`.
+- **Analise bidirecional com Viterbi (`analisarSequenciaVideo`)**: processa toda a fita gravada ao final, apara bordas de toque, poda o historico na troca sustentada entre 1 e 2 maos, suaviza com nucleo bilateral `[0,14; 0,23; 0,26; 0,23; 0,14]` e usa decodificacao Viterbi semi-Markov com fusao de micro-hesitacoes para evitar insercoes espúrias em transicoes e duplicacoes acidentais.
+- **Acúmulo livre em multiplos videos (`anexarTokensAoTexto`)**: cada gravacao anexa seus sinais ao texto ja existente (juntando letras individuais como `C A S A` e separando palavras por espaco), permitindo gravar uma tomada unica de ate 30 s ou varias tomadas curtas com edicao via `Espaco`, `Apagar` e `Limpar`.
 
 ---
 
