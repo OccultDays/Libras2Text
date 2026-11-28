@@ -310,6 +310,56 @@ function decodificarIlhaViterbi(suave, classes) {
   return saida;
 }
 
+function avaliarTrilhaMultiEscala(quadrosTrilha, modelo, usarExpandido, classes) {
+  const caracteristicas = usarExpandido
+    ? montarVetorTemporalExpandido(quadrosTrilha)
+    : montarVetorTemporal(quadrosTrilha);
+  const resLonga = avaliarProbabilidadesModelo(modelo, caracteristicas);
+
+  if (quadrosTrilha.length < 5) {
+    return { caracteristicas, res: resLonga };
+  }
+
+  const tAtual = quadrosTrilha[quadrosTrilha.length - 1].instante;
+  let quadrosCurtos = quadrosTrilha.filter((item) => tAtual - item.instante <= 700);
+  if (quadrosCurtos.length < 3 || quadrosCurtos.length >= quadrosTrilha.length) {
+    quadrosCurtos = quadrosTrilha.slice(-Math.min(5, quadrosTrilha.length - 1));
+  }
+  if (quadrosCurtos.length < 3 || quadrosCurtos.length >= quadrosTrilha.length) {
+    return { caracteristicas, res: resLonga };
+  }
+
+  const carCurta = usarExpandido
+    ? montarVetorTemporalExpandido(quadrosCurtos)
+    : montarVetorTemporal(quadrosCurtos);
+  const resCurta = avaliarProbabilidadesModelo(modelo, carCurta);
+
+  const probs = {};
+  let melhorRotulo = '';
+  let melhorProb = 0;
+  for (const k of classes) {
+    const p = 0.65 * (resLonga.probs[k] || 0) + 0.35 * (resCurta.probs[k] || 0);
+    probs[k] = p;
+    if (p > melhorProb) {
+      melhorProb = p;
+      melhorRotulo = k;
+    }
+  }
+  const probNeutro = 0.65 * resLonga.probNeutro + 0.35 * resCurta.probNeutro;
+  const entropiaNorm = 0.65 * resLonga.entropiaNorm + 0.35 * resCurta.entropiaNorm;
+
+  if (!melhorRotulo || probNeutro >= melhorProb) {
+    return {
+      caracteristicas,
+      res: { probs, probNeutro, melhorRotulo: '', melhorProb: 0, entropiaNorm },
+    };
+  }
+  return {
+    caracteristicas,
+    res: { probs, probNeutro, melhorRotulo, melhorProb, entropiaNorm },
+  };
+}
+
 export function analisarSequenciaVideo(quadrosGravados, modelo, paradaManual = true) {
   if (!Array.isArray(quadrosGravados) || quadrosGravados.length === 0 || !modelo) {
     return [];
@@ -460,10 +510,7 @@ export function analisarSequenciaVideo(quadrosGravados, modelo, paradaManual = t
     const maiorY = Math.max(...trilhasAtivas.map((t) => t.centro[1]));
 
     const avaliacoes = trilhasAtivas.map((trilha) => {
-      const caracteristicas = usarExpandido
-        ? montarVetorTemporalExpandido(trilha.quadros)
-        : montarVetorTemporal(trilha.quadros);
-      const res = avaliarProbabilidadesModelo(modelo, caracteristicas);
+      const { caracteristicas, res } = avaliarTrilhaMultiEscala(trilha.quadros, modelo, usarExpandido, classes);
       const emMov = caracteristicas[104] >= 0.28 || Math.max(caracteristicas[100], caracteristicas[101]) >= 0.24;
       const maoBaixaParada = caracteristicas[88] >= 1.32 || (caracteristicas[88] >= 1.14 && caracteristicas[104] < 0.20);
       let prioridade = res.melhorProb;
@@ -644,6 +691,10 @@ export function analisarSequenciaVideo(quadrosGravados, modelo, paradaManual = t
           fimPasso: nucleo[m - 1].idxPasso,
           iniTempo: nucleo[0].tempo,
           fimTempo: nucleo[m - 1].tempo,
+          iniPassoBruto: ilha[0].idxPasso,
+          fimPassoBruto: ilha[n - 1].idxPasso,
+          iniTempoBruto: ilha[0].tempo,
+          fimTempoBruto: ilha[n - 1].tempo,
           med: massaMelhor / m,
         });
       }
@@ -661,10 +712,15 @@ export function analisarSequenciaVideo(quadrosGravados, modelo, paradaManual = t
         fimPasso: nucleo[m - 1].idxPasso,
         iniTempo: nucleo[0].tempo,
         fimTempo: nucleo[m - 1].tempo,
+        iniPassoBruto: ilha[0].idxPasso,
+        fimPassoBruto: ilha[n - 1].idxPasso,
+        iniTempoBruto: ilha[0].tempo,
+        fimTempoBruto: ilha[n - 1].tempo,
         med: massaMelhor / m,
       });
     } else {
-      for (const d of decodificados) {
+      for (let idxD = 0; idxD < decodificados.length; idxD += 1) {
+        const d = decodificados[idxD];
         const pIni = suave.find((s) => s.tempo >= d.iniTempo) || suave[0];
         const pFim = suave.slice().reverse().find((s) => s.tempo <= d.fimTempo) || suave[m - 1];
         eventosBrutos.push({
@@ -673,6 +729,10 @@ export function analisarSequenciaVideo(quadrosGravados, modelo, paradaManual = t
           fimPasso: pFim.idxPasso,
           iniTempo: d.iniTempo,
           fimTempo: d.fimTempo,
+          iniPassoBruto: idxD === 0 ? ilha[0].idxPasso : pIni.idxPasso,
+          fimPassoBruto: idxD === decodificados.length - 1 ? ilha[n - 1].idxPasso : pFim.idxPasso,
+          iniTempoBruto: idxD === 0 ? ilha[0].tempo : d.iniTempo,
+          fimTempoBruto: idxD === decodificados.length - 1 ? ilha[n - 1].tempo : d.fimTempo,
           med: d.med,
         });
       }
@@ -698,16 +758,20 @@ export function analisarSequenciaVideo(quadrosGravados, modelo, paradaManual = t
   for (const ev of eventosFiltrados) {
     if (tokensFinais.length > 0 && tokensFinais[tokensFinais.length - 1].cls === ev.cls) {
       const ant = tokensFinais[tokensFinais.length - 1];
-      const gapSeg = ev.iniTempo - ant.fimTempo;
+      const gapSeg = ev.iniTempoBruto - ant.fimTempoBruto;
       let quadrosSemMao = 0;
-      for (let k = ant.fimPasso + 1; k < ev.iniPasso; k += 1) {
+      for (let k = ant.fimPassoBruto + 1; k < ev.iniPassoBruto; k += 1) {
         if (passos[k] && passos[k].semMao) quadrosSemMao += 1;
       }
       const ehLetra = ev.cls.length === 1 && ev.cls !== '2';
-      const pausaIntencional = quadrosSemMao >= 5 || gapSeg >= (ehLetra ? 0.55 : 0.95);
+      const pausaIntencional = ehLetra
+        ? (quadrosSemMao >= 5 || gapSeg >= 0.55)
+        : (quadrosSemMao >= 7);
       if (!pausaIntencional) {
         ant.fimPasso = ev.fimPasso;
         ant.fimTempo = ev.fimTempo;
+        ant.fimPassoBruto = ev.fimPassoBruto;
+        ant.fimTempoBruto = ev.fimTempoBruto;
         continue;
       }
     }
